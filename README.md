@@ -129,7 +129,7 @@ With the defaults, an event gets three attempts, with waits of 1s and 2s between
 - **Attempts restart after a crash.** A recovered event gets its full number of attempts again.
 - **`start()` recovers first.** It loads all stored events into the queue before it accepts new ones. With a large backlog, it can take a while.
 - **`stop()` drains.** It waits for all queued events, including their retries, with no overall time limit.
-- **Use one running queue per database file.** Two queues on the same file can both run the same stored events.
+- **Use one process per database file.** Two queues on the same file can both run the same stored events. In a FastAPI app, do not use `uvicorn --workers 4`: each worker is a separate process with its own queue. Run a single worker.
 - **Timeouts need `await`.** A handler that blocks the event loop cannot be timed out.
 
 ## Dead letters
