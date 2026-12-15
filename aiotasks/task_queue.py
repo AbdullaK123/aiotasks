@@ -6,10 +6,7 @@ from pydantic import BaseModel, ValidationError
 from dataclasses import dataclass
 from loguru import logger
 from .event_log import EventLog
-
-type StartupHook[T] = Callable[[], Awaitable[T]]
-type ShutdownHook[T] = Callable[[T], Awaitable[None]]
-type EventHandler = Callable[..., Awaitable[None]]
+from .types import StartupHook, ShutdownHook, EventHandler
 
 
 @dataclass

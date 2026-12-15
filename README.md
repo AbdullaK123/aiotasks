@@ -10,6 +10,8 @@ A small background task queue for `asyncio`. It runs inside your process and sto
 
 It needs no broker and no separate worker process.
 
+It also includes `TaskRunner`, a small runner for [repeating tasks](#repeating-tasks).
+
 ## Install
 
 Requires Python 3.14 or later. From a clone of this repository:
@@ -147,6 +149,48 @@ SELECT id, event, payload, error, attempts, datetime(died_at, 'unixepoch')
 FROM dead_letters
 ORDER BY died_at DESC;
 ```
+
+## Repeating tasks
+
+`TaskRunner` runs background tasks on a timer, such as a cache refresh or an hourly sync. It is separate from `TaskQueue` and stores nothing on disk.
+
+```python
+import asyncio
+
+from aiotasks import TaskRunner
+
+runner = TaskRunner()
+
+
+@runner.task("refresh-cache", interval=60)
+async def refresh_cache():
+    print("Refreshing cache")
+
+
+@runner.task("warm-up")
+async def warm_up():
+    print("Runs once, at startup")
+
+
+async def main():
+    await runner.start()
+    try:
+        await asyncio.sleep(300)  # your app runs here
+    finally:
+        await runner.stop()
+
+
+asyncio.run(main())
+```
+
+- **`interval` is in seconds.** It must be positive. Without it, the task runs once per `start()`.
+- **The first run is immediate.** The wait begins when a run finishes, so runs of one task never overlap.
+- **A failed run is logged.** A repeating task tries again after its interval. There is no retry policy.
+- **There is no time limit on a run.** A task that hangs never reaches its next run.
+- **`stop()` cancels running tasks.** Unlike `TaskQueue`, it does not wait for them to finish their work.
+- **Task names must be unique.**
+
+`TaskRunner` has the same `on_startup` and `on_shutdown` hooks as `TaskQueue`, and passes the startup result to every task as its first argument. Here, the startup hook must not return `None`. An error in the shutdown hook is logged, not raised.
 
 ## Development
 
