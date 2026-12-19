@@ -3,7 +3,7 @@ from collections.abc import Awaitable, Callable
 from typing import cast
 
 from aiotasks.messaging import Inbox
-from aiotasks.messaging.inbox import connect, InboxClosedError
+from aiotasks.messaging.inbox import create_inbox_publisher, InboxClosedError
 from aiotasks.types import StartupHook, ShutdownHook
 from loguru import logger
 
@@ -28,7 +28,7 @@ class VirtualThreadHandle[T, M]:
         self._handler = handler
         self._on_startup = on_startup
         self._on_shutdown = on_shutdown
-        self._dispatcher = connect(inbox)
+        self._dispatcher = create_inbox_publisher(inbox)
 
         self._task: asyncio.Task[None] | None = None
         self._done_listener: asyncio.Task[None] | None = None
@@ -272,6 +272,8 @@ class VirtualThread[T, M]:
         self,
         handler: ThreadHandler[T, M],
     ) -> ThreadHandler[T, M]:
+        if self._handler is not None:
+            raise ValueError("A virtual thread can only have one handler")
         self._handler = handler
         return handler
 

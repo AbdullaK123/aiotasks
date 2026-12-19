@@ -102,7 +102,7 @@ class Inbox[T]:
         return items
 
 
-def connect[M](
+def create_inbox_publisher[M](
     inbox: Inbox[M],
 ) -> Callable[[M, float | None], Awaitable[None]]:
 

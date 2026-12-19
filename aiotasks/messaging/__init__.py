@@ -1,1 +1,1 @@
-from .inbox import Inbox
+from .inbox import Inbox, create_inbox_publisher, InboxClosedError

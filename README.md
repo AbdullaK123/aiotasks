@@ -10,7 +10,15 @@ A small background task queue for `asyncio`. It runs inside your process and sto
 
 It needs no broker and no separate worker process.
 
-It also includes `TaskRunner`, a small runner for [repeating tasks](#repeating-tasks).
+It also includes small in-memory building blocks. They store nothing on disk.
+
+| Need | Use |
+|---|---|
+| Work that must survive a restart | [`TaskQueue`](#quick-start) |
+| Work on a timer | [`TaskRunner`](#repeating-tasks) |
+| A typed message queue between tasks | [`Inbox`](#inboxes) |
+| A long-running worker that reads its own messages | [`VirtualThread`](#virtual-threads) |
+| A worker with private state that handles one message at a time | [`Actor`](#actors) |
 
 ## Install
 
@@ -191,6 +199,156 @@ asyncio.run(main())
 - **Task names must be unique.**
 
 `TaskRunner` has the same `on_startup` and `on_shutdown` hooks as `TaskQueue`, and passes the startup result to every task as its first argument. Here, the startup hook must not return `None`. An error in the shutdown hook is logged, not raised.
+
+## Inboxes
+
+An `Inbox` is a typed message queue in memory, with a size limit. Producers send to it. One consumer reads from it.
+
+```python
+import asyncio
+
+from aiotasks import Inbox, create_inbox_publisher
+
+
+async def main():
+    inbox = Inbox[str](maxsize=10)
+    send = create_inbox_publisher(inbox)
+
+    await send("hello")
+    await send("world")
+    inbox.close()
+
+    async for message in inbox:
+        print(message)  # hello, then world
+
+
+asyncio.run(main())
+```
+
+**Sending.** `Inbox` has no send method. `create_inbox_publisher(inbox)` returns a `send(message, timeout=None)` function. Give it to producers: they can send, but they cannot read or close the inbox.
+
+- When the inbox is full, `send` waits for space. After `timeout` seconds, it raises `TimeoutError`.
+- Sending to a closed inbox raises `InboxClosedError`.
+
+**Receiving:**
+
+| Method | What it does |
+|---|---|
+| `await receive(timeout=None)` | Waits for one message. Raises `TimeoutError` after `timeout` seconds. |
+| `receive_nowait()` | Returns one message now. Raises `asyncio.QueueEmpty` if there is none. |
+| `await receive_batch(size, timeout=None)` | Waits for one message, then adds up to `size - 1` more that are already waiting. |
+| `async for message in inbox` | Gives each message. Ends when the inbox is closed and empty. |
+| `async for batch in inbox.batches(size)` | Same, in lists of up to `size` messages. |
+| `drain()` | Takes all waiting messages without waiting. |
+
+**Closing.** `close()` stops new sends. Readers still get the messages that are already waiting. After the last one, `receive()` raises `InboxClosedError` and loops end.
+
+`pending` is the number of waiting messages. `empty` and `closed` are booleans.
+
+## Virtual threads
+
+A `VirtualThread` is a definition for a long-running task with its own inbox. `spawn()` starts a new instance of it. You can spawn as many instances as you need while the app runs.
+
+```python
+import asyncio
+
+from aiotasks import Inbox, VirtualThread
+
+counter = VirtualThread[dict, int]()
+
+
+@counter.on_startup
+async def open_state():
+    return {"total": 0}
+
+
+@counter.on_shutdown
+async def report(state):
+    print("total:", state["total"])
+
+
+@counter.handler
+async def count(state, inbox: Inbox[int]):
+    async for number in inbox:
+        state["total"] += number
+
+
+async def main():
+    worker = await counter.spawn("counter-1")
+    for n in range(5):
+        await worker.send(n)
+    await worker.stop()  # prints "total: 10"
+
+
+asyncio.run(main())
+```
+
+The handler gets the context and the inbox. It decides how to read: one message at a time, in batches, or with a timeout. To end the thread, return from the handler.
+
+`spawn(name, inbox_size=100)` returns a handle:
+
+| Member | What it does |
+|---|---|
+| `await send(message, timeout=None)` | Puts a message in the thread's inbox. Waits while the inbox is full. |
+| `await stop(grace_period=5.0)` | Closes the inbox and waits for the thread to end. If the handler still runs after `grace_period` seconds, `stop()` cancels it. |
+| `await join()` | Waits for the thread to end, but does not stop it. |
+| `name` | The name given to `spawn()`. |
+| `running` | `True` until the thread ends or starts to stop. |
+| `ended` | `True` after the thread and its shutdown hook are done. |
+| `crashed`, `error` | Set when the handler raised an exception. |
+| `shutdown_error` | Set when the shutdown hook raised an exception. |
+
+- **Each spawn gets its own context.** `spawn()` calls the startup hook once per instance. Without a startup hook, the context is `None`. The startup hook must not return `None`.
+- **Register the startup hook before the shutdown hook.**
+- **The shutdown hook always runs** when the thread ends: by return, `stop()`, crash, or cancel. An error in it is logged, not raised.
+- **Messages left in the inbox when the thread ends are dropped.**
+- **A crash is logged.** After a crash, `send()` raises `RuntimeError`, with the handler's exception as its cause.
+- **`send()` after `stop()` raises `RuntimeError`.** Calling `stop()` twice is safe.
+- **A handle cannot restart.** Spawn a new instance.
+- **A thread cannot `stop()` or `join()` itself.** That raises `RuntimeError`. To end from inside, return from the handler.
+- **One handler per definition.** A second `@handler` raises `ValueError`.
+
+## Actors
+
+An `Actor` is a virtual thread that handles one message at a time. You write a handler for a single message. The actor runs the read loop for you.
+
+```python
+import asyncio
+
+from aiotasks import Actor
+
+account = Actor[dict, int]()
+
+
+@account.on_startup
+async def open_account():
+    return {"balance": 0}
+
+
+@account.handler
+async def deposit(state, amount: int):
+    if amount <= 0:
+        raise ValueError("Deposit must be positive")
+    state["balance"] += amount
+
+
+async def main():
+    alice = await account.spawn("account-alice")
+    await alice.send(50)
+    await alice.send(-10)  # logged, then skipped
+    await alice.send(25)
+    await alice.stop()
+
+
+asyncio.run(main())
+```
+
+- **One message at a time, in order.** The handler never runs twice at once for the same actor. The context needs no lock.
+- **A failed message does not stop the actor.** The error is logged with the actor's name. The actor goes on to the next message.
+- **Changes are not rolled back.** If the handler changes the context and then raises, the change stays.
+- **`stop()` handles waiting messages first**, within the grace period.
+- **`spawn()` returns the same handle** as a virtual thread, with the same hooks and rules.
+- **One handler per actor.** A second `@handler` raises `ValueError`.
 
 ## Development
 
