@@ -1,4 +1,4 @@
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable, Awaitable
 import asyncio
 
 
@@ -6,11 +6,9 @@ class Inbox[T]:
 
     def __init__(
         self,
-        maxsize: int,
-        polling_interval: float = 0.5
+        maxsize: int
     ):
         self._queue: asyncio.Queue[T] = asyncio.Queue(maxsize=maxsize)
-        self._polling_interval = polling_interval
 
     @property
     def pending(self) -> int:
@@ -67,4 +65,9 @@ class Inbox[T]:
             items.append(self.receive_nowait())
         return items
 
-    
+
+def connect[M](inbox: Inbox[M]) -> Callable[[M, float | None], Awaitable[None]]:
+    async def send(message: M, timeout: float | None = None):
+        async with asyncio.timeout(timeout):
+            await inbox._queue.put(message)
+    return send
