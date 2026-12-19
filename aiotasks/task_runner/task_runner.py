@@ -2,7 +2,7 @@ import asyncio
 from dataclasses import dataclass
 from collections.abc import Callable, Awaitable
 from loguru import logger
-from .types import Task, StartupHook, ShutdownHook
+from aiotasks.types import Task, StartupHook, ShutdownHook
 
 
 

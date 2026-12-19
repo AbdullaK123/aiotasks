@@ -5,8 +5,8 @@ from collections.abc import Callable, Awaitable
 from pydantic import BaseModel, ValidationError
 from dataclasses import dataclass
 from loguru import logger
-from .event_log import EventLog
-from .types import StartupHook, ShutdownHook, EventHandler
+from aiotasks.event_log import EventLog
+from aiotasks.types import StartupHook, ShutdownHook, EventHandler
 
 
 @dataclass
@@ -273,7 +273,7 @@ class TaskQueue[T]:
 
         try:
             if self._listen_loop is None or self._listen_loop.done():
-                raise RuntimeError("Event bus listener is unavailable")
+                raise RuntimeError("Task queue listener is unavailable")
 
             event_id = uuid.uuid4().hex
 
@@ -305,7 +305,7 @@ class TaskQueue[T]:
         # own bus while occupying its execution capacity.
         if asyncio.current_task() in self._running_tasks:
             raise RuntimeError(
-                "Handlers can not publish to their own event bus"
+                "Handlers can not publish to their own task queue"
             )
 
         handler = self._handlers.get(event)
@@ -356,7 +356,7 @@ class TaskQueue[T]:
     async def _start(self):
         async with self._lifecycle_lock:
             if self._running or self._listen_loop is not None:
-                raise ValueError("Can not start event bus twice")
+                raise ValueError("Can not start task queue twice")
 
             try:
                 await self._event_log.start()
@@ -451,7 +451,7 @@ class TaskQueue[T]:
         async with self._lifecycle_lock:
             if not self._running:
                 raise ValueError(
-                    "Can not stop an event bus you haven't started"
+                    "Can not stop a task queue you haven't started"
                 )
 
             # Close admission before waiting for publishers.
@@ -477,7 +477,7 @@ class TaskQueue[T]:
 
                     if self._listen_loop.done():
                         raise RuntimeError(
-                            "Event bus listener terminated unexpectedly"
+                            "Task queue listener terminated unexpectedly"
                         )
 
                     await drain_task
