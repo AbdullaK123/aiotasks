@@ -3,7 +3,7 @@ from collections.abc import Awaitable, Callable
 from typing import cast
 
 from aiotasks.messaging import Inbox
-from aiotasks.messaging.inbox import connect
+from aiotasks.messaging.inbox import connect, InboxClosedError
 from aiotasks.types import StartupHook, ShutdownHook
 from loguru import logger
 
@@ -78,11 +78,15 @@ class VirtualThreadHandle[T, M]:
         try:
             await self._handler(ctx, self._inbox)
 
+        except InboxClosedError:
+            pass
+
         except asyncio.CancelledError:
             raise
 
         except Exception as exc:
             self._error = exc
+
             logger.exception(
                 "virtual_thread.error",
                 name=self._name,
@@ -203,8 +207,14 @@ class VirtualThreadHandle[T, M]:
 
         await asyncio.shield(listener)
 
-    async def stop(self) -> None:
+    async def stop(
+        self,
+        grace_period: float = 5.0,
+    ) -> None:
         self._check_self_wait()
+
+        if grace_period < 0:
+            raise ValueError("Grace period cannot be negative")
 
         async with self._lifecycle_lock:
             task = self._task
@@ -217,9 +227,17 @@ class VirtualThreadHandle[T, M]:
 
             if not self._stopping:
                 self._stopping = True
+                self._inbox.close()
 
                 if not task.done():
-                    task.cancel()
+                    timer = asyncio.get_running_loop().call_later(
+                        grace_period,
+                        task.cancel,
+                    )
+
+                    task.add_done_callback(
+                        lambda _: timer.cancel()
+                    )
 
         await asyncio.shield(listener)
 

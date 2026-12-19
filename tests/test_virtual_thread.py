@@ -113,7 +113,7 @@ async def test_stop_without_shutdown_hook_crashes():
         await asyncio.Event().wait()
 
     handle = await thread.spawn('plain')
-    await wait(handle.stop())
+    await wait(handle.stop(grace_period=0.05))
     assert not handle.running
 
 
@@ -181,7 +181,7 @@ async def test_full_mailbox_blocks_sender_forever():
         with pytest.raises(TimeoutError):
             await wait(handle.send('no room', timeout=0.05))
     finally:
-        await wait(handle.stop())
+        await wait(handle.stop(grace_period=0.05))
 
 
 async def test_two_stops_at_once_close_resource_twice():
@@ -302,3 +302,67 @@ async def test_thread_that_returns_keeps_its_resource_open():
     handle = await thread.spawn('short')
     await wait(handle.join())
     assert log == ['closed'], 'A thread that finished on its own never closed its resource'
+
+
+async def test_stop_drops_waiting_messages():
+    handled = []
+    thread = VirtualThread()
+
+    @thread.on_startup
+    async def startup():
+        return {}
+
+    @thread.handler
+    async def handler(ctx, inbox):
+        async for message in inbox:
+            await asyncio.sleep(0.01)  # a small database write
+            handled.append(message)
+
+    handle = await thread.spawn('writer')
+    for i in range(3):
+        await wait(handle.send(i))
+    await wait(handle.stop(grace_period=LIMIT / 2))
+    assert handled == [0, 1, 2], 'Messages accepted before stop() were thrown away'
+
+
+async def test_stop_hangs_on_handler_that_ignores_inbox():
+    log = []
+    thread = VirtualThread()
+
+    @thread.on_startup
+    async def startup():
+        return {}
+
+    @thread.on_shutdown
+    async def shutdown(ctx):
+        log.append('closed')
+
+    @thread.handler
+    async def handler(ctx, inbox):
+        try:
+            await asyncio.Event().wait()  # a monitor loop that never reads
+        finally:
+            log.append('handler ended')
+
+    handle = await thread.spawn('monitor')
+    await wait(handle.stop(grace_period=0.05))
+    assert log == ['handler ended', 'closed'], \
+        'A handler that ignores its inbox was never forced to stop'
+
+
+async def test_send_after_stop_is_accepted():
+    thread = VirtualThread()
+
+    @thread.on_startup
+    async def startup():
+        return {}
+
+    @thread.handler
+    async def handler(ctx, inbox):
+        async for message in inbox:
+            pass
+
+    handle = await thread.spawn('closed')
+    await wait(handle.stop(grace_period=0.05))
+    with pytest.raises(RuntimeError):
+        await wait(handle.send('too late'))
