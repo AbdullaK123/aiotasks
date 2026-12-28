@@ -12,35 +12,35 @@ class Payload(BaseModel):
     value: int
 
 
-async def rows(path, table='events'):
+async def rows(path, table='jobs'):
     async with aiosqlite.connect(path) as db:
         async with db.execute(f'SELECT id, attempts, error FROM {table} ORDER BY id') as cursor:
             return await cursor.fetchall()
 
 
 async def test_restart_and_success(tmp_path):
-    path = str(tmp_path / 'events.db')
+    path = str(tmp_path / 'jobs.db')
     q = TaskQueue(db_path=path)
     seen = []
 
-    @q.on('work', Payload, RetryPolicy(delay_seconds=0))
+    @q.job('work', Payload, RetryPolicy(delay_seconds=0))
     async def work(value):
         seen.append(value)
 
     for value in (1, 2):
         await q.start()
-        await connect(q)('work', {'value': value})
+        await create_producer(q)('work', {'value': value})
         await asyncio.wait_for(q.stop(), 5)
         assert not await rows(path)
     assert seen == [1, 2]
 
 
 async def test_retry_success(tmp_path):
-    path = str(tmp_path / 'events.db')
+    path = str(tmp_path / 'jobs.db')
     q = TaskQueue(db_path=path)
     attempts = 0
 
-    @q.on('work', Payload, RetryPolicy(delay_seconds=0))
+    @q.job('work', Payload, RetryPolicy(delay_seconds=0))
     async def work(value):
         nonlocal attempts
         attempts += 1
@@ -49,7 +49,7 @@ async def test_retry_success(tmp_path):
         assert (await rows(path))[0][1:] == (2, 'temporary')
 
     await q.start()
-    await q.publish('work', {'value': 1})
+    await q.enqueue('work', {'value': 1})
     await asyncio.wait_for(q.stop(), 5)
     assert attempts == 3
     assert not await rows(path)
@@ -57,73 +57,73 @@ async def test_retry_success(tmp_path):
 
 
 async def test_exhausted_metadata_and_concurrent_deadletters(tmp_path):
-    path = str(tmp_path / 'events.db')
-    q = TaskQueue(db_path=path, max_concurrent_events=4)
+    path = str(tmp_path / 'jobs.db')
+    q = TaskQueue(db_path=path, max_concurrent_jobs=4)
     attempts = {}
 
-    @q.on('work', Payload, RetryPolicy(delay_seconds=0))
+    @q.job('work', Payload, RetryPolicy(delay_seconds=0))
     async def work(value):
         attempts[value] = attempts.get(value, 0) + 1
         raise RuntimeError(f'failure {attempts[value]}')
 
     await q.start()
-    ids = await asyncio.gather(*(q.publish('work', {'value': i}) for i in range(8)))
+    ids = await asyncio.gather(*(q.enqueue('work', {'value': i}) for i in range(8)))
     await asyncio.wait_for(q.stop(), 15)
     assert not await rows(path)
     assert await rows(path, 'dead_letters') == [(i, 3, 'failure 3') for i in sorted(ids)]
 
 
 async def test_timeout_retried(tmp_path):
-    path = str(tmp_path / 'events.db')
-    q = TaskQueue(db_path=path, handler_timeout_seconds=.02)
+    path = str(tmp_path / 'jobs.db')
+    q = TaskQueue(db_path=path, job_timeout_seconds=.02)
     count = 0
 
-    @q.on('work', Payload, RetryPolicy(delay_seconds=.03))
+    @q.job('work', Payload, RetryPolicy(delay_seconds=.03))
     async def work(value):
         nonlocal count
         count += 1
         await asyncio.sleep(1)
 
     await q.start()
-    await q.publish('work', {'value': 1})
+    await q.enqueue('work', {'value': 1})
     await asyncio.wait_for(q.stop(), 5)
     assert count == 3
     assert not await rows(path)
     assert (await rows(path, 'dead_letters'))[0][1] == 3
 
 
-async def test_recovery_and_invalid_events(tmp_path):
-    path = str(tmp_path / 'events.db')
-    log = EventLog(path)
+async def test_recovery_and_invalid_jobs(tmp_path):
+    path = str(tmp_path / 'jobs.db')
+    log = JobLog(path)
     await log.start()
     await log.write('valid', 'work', '{"value": 4}')
     await log.write('invalid', 'work', '{}')
     await log.write('unknown', 'missing', '{}')
     await log.stop()
-    q = TaskQueue(db_path=path, maxsize=1, max_concurrent_events=1)
+    q = TaskQueue(db_path=path, maxsize=1, max_concurrent_jobs=1)
     seen = []
 
-    @q.on('work', Payload, RetryPolicy(delay_seconds=0))
+    @q.job('work', Payload, RetryPolicy(delay_seconds=0))
     async def work(value):
         seen.append(value)
 
     await asyncio.wait_for(q.start(), 5)
     with pytest.raises(ValidationError):
-        await q.publish('work', {})
+        await q.enqueue('work', {})
     await asyncio.wait_for(q.stop(), 5)
     assert seen == [4]
     assert not await rows(path)
     assert [r[0] for r in await rows(path, 'dead_letters')] == ['invalid', 'unknown']
 
 
-async def test_deadletter_rollback_preserves_event(tmp_path):
-    path = str(tmp_path / 'events.db')
-    log = EventLog(path)
+async def test_deadletter_rollback_preserves_job(tmp_path):
+    path = str(tmp_path / 'jobs.db')
+    log = JobLog(path)
     await log.start()
     try:
         await log.write('a', 'work', '{}')
         async with aiosqlite.connect(path, isolation_level=None) as db:
-            await db.execute("CREATE TRIGGER fail_delete BEFORE DELETE ON events WHEN OLD.id = 'a' BEGIN SELECT RAISE(ABORT, 'forced failure'); END")
+            await db.execute("CREATE TRIGGER fail_delete BEFORE DELETE ON jobs WHEN OLD.id = 'a' BEGIN SELECT RAISE(ABORT, 'forced failure'); END")
         with pytest.raises(aiosqlite.IntegrityError):
             await log.write_to_deadletter('a')
         assert (await rows(path))[0][0] == 'a'
@@ -135,14 +135,14 @@ async def test_deadletter_rollback_preserves_event(tmp_path):
 
 
 async def test_backpressure_and_drain(tmp_path):
-    path = str(tmp_path / 'events.db')
-    q = TaskQueue(db_path=path, maxsize=1, max_concurrent_events=1,
+    path = str(tmp_path / 'jobs.db')
+    q = TaskQueue(db_path=path, maxsize=1, max_concurrent_jobs=1,
                   admission_timeout_seconds=.05)
     entered = asyncio.Event()
     release = asyncio.Event()
     seen = []
 
-    @q.on('work', Payload, RetryPolicy(delay_seconds=0))
+    @q.job('work', Payload, RetryPolicy(delay_seconds=0))
     async def work(value):
         entered.set()
         await release.wait()
@@ -150,11 +150,11 @@ async def test_backpressure_and_drain(tmp_path):
 
     await q.start()
     try:
-        await q.publish('work', {'value': 1})
+        await q.enqueue('work', {'value': 1})
         await asyncio.wait_for(entered.wait(), 2)
-        await q.publish('work', {'value': 2})
+        await q.enqueue('work', {'value': 2})
         with pytest.raises(TimeoutError):
-            await q.publish('work', {'value': 3})
+            await q.enqueue('work', {'value': 3})
         assert len(await rows(path)) == 2
     finally:
         release.set()
@@ -164,7 +164,7 @@ async def test_backpressure_and_drain(tmp_path):
 
 
 async def test_startup_failure_and_restart(tmp_path):
-    q = TaskQueue(db_path=str(tmp_path / 'events.db'))
+    q = TaskQueue(db_path=str(tmp_path / 'jobs.db'))
     @q.on_startup
     async def startup():
         raise RuntimeError('startup failed')

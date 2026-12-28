@@ -1,12 +1,12 @@
 import asyncio
 import uuid
 from tenacity import retry, stop_after_attempt, wait_exponential, RetryCallState, RetryError
-from collections.abc import Callable, Awaitable
+from collections.abc import Callable
 from pydantic import BaseModel, ValidationError
 from dataclasses import dataclass
 from loguru import logger
-from aiotasks.event_log import EventLog
-from aiotasks.types import StartupHook, ShutdownHook, EventHandler
+from aiotasks.job_log import JobLog
+from aiotasks.types import StartupHook, ShutdownHook, JobHandler
 
 
 @dataclass
@@ -16,8 +16,8 @@ class RetryPolicy:
     backoff_multiplier: float = 2.0  # 1s, 2s, 4s
 
 @dataclass
-class RegisteredHandler:
-    handler: EventHandler
+class RegisteredJob:
+    func: JobHandler
     payload_schema: type[BaseModel]
     retry_policy: RetryPolicy
 
@@ -29,21 +29,21 @@ class TaskQueue[T]:
         *,
         db_path: str,
         maxsize: int = 100,
-        handler_timeout_seconds: float = 5,
-        max_concurrent_events: int = 10,
+        job_timeout_seconds: float = 5,
+        max_concurrent_jobs: int = 10,
         admission_timeout_seconds: float = 5
     ):
         if maxsize < 1:
             raise ValueError("maxsize must be positive")
 
-        if max_concurrent_events < 1:
+        if max_concurrent_jobs < 1:
             raise ValueError(
-                "max_concurrent_events must be positive"
+                "max_concurrent_jobs must be positive"
             )
 
-        if handler_timeout_seconds <= 0:
+        if job_timeout_seconds <= 0:
             raise ValueError(
-                "handler_timeout_seconds must be positive"
+                "job_timeout_seconds must be positive"
             )
 
         if admission_timeout_seconds <= 0:
@@ -51,17 +51,17 @@ class TaskQueue[T]:
                 "admission_timeout_seconds must be positive"
             )
 
-        self._inbox = asyncio.Queue(maxsize=maxsize)
+        self._queue = asyncio.Queue(maxsize=maxsize)
 
-        self._handler_timeout_seconds = handler_timeout_seconds
+        self._job_timeout_seconds = job_timeout_seconds
         self._admission_timeout_seconds = admission_timeout_seconds
 
-        self._max_concurrent_events = max_concurrent_events
+        self._max_concurrent_jobs = max_concurrent_jobs
         self._semaphore = asyncio.Semaphore(
-            max_concurrent_events
+            max_concurrent_jobs
         )
 
-        # Reserve queue capacity before persisting an event.
+        # Reserve queue capacity before persisting a job.
         self._queue_slots = asyncio.BoundedSemaphore(maxsize)
 
         self._lifecycle_lock = asyncio.Lock()
@@ -72,22 +72,22 @@ class TaskQueue[T]:
         self._ctx: T | None = None
         self._context_initialized = False
 
-        self._handlers: dict[str, RegisteredHandler] = {}
+        self._jobs: dict[str, RegisteredJob] = {}
 
         self._running = False
-        self._listen_loop: asyncio.Task | None = None
+        self._consumer_task: asyncio.Task | None = None
 
-        self._running_tasks: set[asyncio.Task] = set()
-        self._publishing_tasks: set[asyncio.Task] = set()
+        self._worker_tasks: set[asyncio.Task] = set()
+        self._enqueue_tasks: set[asyncio.Task] = set()
 
-        self._event_log = EventLog(path=db_path)
+        self._job_log = JobLog(path=db_path)
 
     @property
     def running(self) -> bool:
         return (
             self._running
-            and self._listen_loop is not None
-            and not self._listen_loop.done()
+            and self._consumer_task is not None
+            and not self._consumer_task.done()
         )
 
     def on_startup(self, hook: StartupHook[T]) -> StartupHook[T]:
@@ -103,7 +103,7 @@ class TaskQueue[T]:
         self._on_shutdown = hook
         return hook
 
-    def on(
+    def job(
         self,
         name: str,
         payload_schema: type[BaseModel],
@@ -113,14 +113,14 @@ class TaskQueue[T]:
         if retry_policy.max_retries < 1:
             raise ValueError("max_retries must be positive")
 
-        def decorator(func: EventHandler) -> EventHandler:
-            if name in self._handlers:
+        def decorator(func: JobHandler) -> JobHandler:
+            if name in self._jobs:
                 raise ValueError(
-                    "Only one handler per event type is allowed"
+                    "Only one handler per job name is allowed"
                 )
 
-            self._handlers[name] = RegisteredHandler(
-                handler=func,
+            self._jobs[name] = RegisteredJob(
+                func=func,
                 payload_schema=payload_schema,
                 retry_policy=retry_policy
             )
@@ -129,141 +129,140 @@ class TaskQueue[T]:
 
         return decorator
 
-    async def _on_retry(self, event_id: str, state: RetryCallState):
-        await self._event_log.update(
-            event_id,
+    async def _on_retry(self, job_id: str, state: RetryCallState):
+        await self._job_log.update(
+            job_id,
             attempts=state.attempt_number,
             last_error=str(state.outcome.exception())
         )
 
-    async def _run_handler(
+    async def _run_job(
         self,
-        handler: RegisteredHandler,
-        event_id: str,
-        event: str,
+        job: RegisteredJob,
+        job_id: str,
+        job_name: str,
         payload: str
     ):
         try:
             try:
-                validated_payload = handler.payload_schema.model_validate_json(payload)
+                validated_payload = job.payload_schema.model_validate_json(payload)
             except ValidationError as e:
-                await self._event_log.update(event_id, 0, str(e))
-                await self._event_log.write_to_deadletter(event_id)
+                await self._job_log.update(job_id, 0, str(e))
+                await self._job_log.write_to_deadletter(job_id)
                 return
 
             async def on_retry(state: RetryCallState):
-                await self._on_retry(event_id, state)
+                await self._on_retry(job_id, state)
 
-            async def execute_handler():
-                async with asyncio.timeout(self._handler_timeout_seconds):
+            async def execute_job():
+                async with asyncio.timeout(self._job_timeout_seconds):
                     if self._context_initialized:
-                        await handler.handler(self._ctx, **dict(validated_payload))
+                        await job.func(self._ctx, **dict(validated_payload))
                     else:
-                        await handler.handler(**dict(validated_payload))
+                        await job.func(**dict(validated_payload))
 
             retrier = retry(
-                stop=stop_after_attempt(handler.retry_policy.max_retries),
+                stop=stop_after_attempt(job.retry_policy.max_retries),
                 wait=wait_exponential(
-                    multiplier=handler.retry_policy.delay_seconds,
-                    exp_base=handler.retry_policy.backoff_multiplier
+                    multiplier=job.retry_policy.delay_seconds,
+                    exp_base=job.retry_policy.backoff_multiplier
                 ),
                 before_sleep=on_retry,
             )
 
             try:
-                await retrier(execute_handler)()
+                await retrier(execute_job)()
             except RetryError as e:
                 error = str(e.last_attempt.exception())
-                await self._event_log.update(
-                    event_id, e.last_attempt.attempt_number, error
+                await self._job_log.update(
+                    job_id, e.last_attempt.attempt_number, error
                 )
-                await self._event_log.write_to_deadletter(event_id)
-                logger.error("task_queue.retries_exhausted", event=event,
-                             event_id=event_id, error=error)
+                await self._job_log.write_to_deadletter(job_id)
+                logger.error("task_queue.retries_exhausted", job_name=job_name,
+                             job_id=job_id, error=error)
             else:
-                await self._event_log.done(event_id)
+                await self._job_log.done(job_id)
 
         except Exception:
-            logger.exception("task_queue.handler_failed", event=event,
-                             event_id=event_id)
+            logger.exception("task_queue.job_failed", job_name=job_name,
+                             job_id=job_id)
         finally:
             self._semaphore.release()
-            self._inbox.task_done()
+            self._queue.task_done()
 
-    async def _schedule_task(
+    async def _start_worker(
         self,
-        handler: RegisteredHandler,
-        event_id: str,
-        event: str,
+        job: RegisteredJob,
+        job_id: str,
+        job_name: str,
         payload: str
     ):
-        # The listener has already acquired the semaphore.
+        # The consumer has already acquired the semaphore.
         task = asyncio.create_task(
-            self._run_handler(
-                handler,
-                event_id,
-                event,
+            self._run_job(
+                job,
+                job_id,
+                job_name,
                 payload
             )
         )
 
-        self._running_tasks.add(task)
-        task.add_done_callback(self._running_tasks.discard)
+        self._worker_tasks.add(task)
+        task.add_done_callback(self._worker_tasks.discard)
 
-    async def _listen(self):
+    async def _consume(self):
         while True:
             # Acquire execution capacity before removing work
-            # from the inbox.
+            # from the queue.
             await self._semaphore.acquire()
 
             try:
-                event_id, event, payload = await self._inbox.get()
+                job_id, job_name, payload = await self._queue.get()
             except BaseException:
                 self._semaphore.release()
                 raise
 
             self._queue_slots.release()
 
-            handler = self._handlers.get(event)
+            job = self._jobs.get(job_name)
 
-            if handler is not None:
-                await self._schedule_task(
-                    handler,
-                    event_id,
-                    event,
+            if job is not None:
+                await self._start_worker(
+                    job,
+                    job_id,
+                    job_name,
                     payload
                 )
 
             else:
                 logger.error(
-                    "task_queue.unregistered_event",
-                    event=event,
-                    event_id=event_id
+                    "task_queue.unregistered_job",
+                    job_name=job_name,
+                    job_id=job_id
                 )
 
                 try:
-                    await self._event_log.update(event_id, 0, "Unregistered event")
-                    await self._event_log.write_to_deadletter(event_id)
+                    await self._job_log.update(job_id, 0, "Unregistered job")
+                    await self._job_log.write_to_deadletter(job_id)
                 except Exception:
                     logger.exception(
-                        "task_queue.wal_failure",
-                        event_id=event_id
+                        "task_queue.job_log_failure",
+                        job_id=job_id
                     )
                 finally:
                     self._semaphore.release()
-                    self._inbox.task_done()
+                    self._queue.task_done()
 
     async def _recover(self):
-        # Recovery uses the same bounded queue as ordinary
-        # publication, rather than scheduling handlers directly.
-        async for event_id, event, payload in self._event_log.recover():
+        # Recovered jobs use the same bounded queue as new jobs.
+        async for job_id, job_name, payload in self._job_log.recover():
             await self._queue_slots.acquire()
 
-            self._inbox.put_nowait(
-                (event_id, event, payload)
+            self._queue.put_nowait(
+                (job_id, job_name, payload)
             )
 
-    async def _publish(self, event: str, payload: str) -> str:
+    async def _enqueue(self, job_name: str, payload: str) -> str:
         async with asyncio.timeout(
             self._admission_timeout_seconds
         ):
@@ -272,69 +271,69 @@ class TaskQueue[T]:
         enqueued = False
 
         try:
-            if self._listen_loop is None or self._listen_loop.done():
-                raise RuntimeError("Task queue listener is unavailable")
+            if self._consumer_task is None or self._consumer_task.done():
+                raise RuntimeError("Task queue consumer is unavailable")
 
-            event_id = uuid.uuid4().hex
+            job_id = uuid.uuid4().hex
 
-            await self._event_log.write(
-                event_id=event_id,
-                event=event,
+            await self._job_log.write(
+                job_id=job_id,
+                job_name=job_name,
                 payload=payload
             )
 
-            self._inbox.put_nowait(
-                (event_id, event, payload)
+            self._queue.put_nowait(
+                (job_id, job_name, payload)
             )
 
             enqueued = True
 
-            return event_id
+            return job_id
 
         finally:
             if not enqueued:
                 self._queue_slots.release()
 
-    async def publish(self, event: str, payload: dict) -> str:
+    async def enqueue(self, job_name: str, payload: dict) -> str:
         if not self.running:
             raise ValueError(
-                "Can not publish to a bus that is not running"
+                "Can not enqueue jobs on a queue that is not running"
             )
 
         # Prevent handlers from waiting for capacity in their
-        # own bus while occupying its execution capacity.
-        if asyncio.current_task() in self._running_tasks:
+        # own queue while occupying its execution capacity.
+        if asyncio.current_task() in self._worker_tasks:
             raise RuntimeError(
-                "Handlers can not publish to their own task queue"
+                "Handlers can not enqueue jobs on their own task queue"
             )
 
-        handler = self._handlers.get(event)
+        job = self._jobs.get(job_name)
 
-        if handler is None:
-            raise ValueError(f"Unregistered event: {event}")
+        if job is None:
+            raise ValueError(f"Unregistered job: {job_name}")
 
-        # Validate and serialize before admitting the event.
+        # Validate and serialize before admitting the job.
         # The persisted and queued payloads are identical.
         snapshot = (
-            handler.payload_schema
+            job.payload_schema
             .model_validate(payload)
             .model_dump_json(round_trip=True)
         )
 
         task = asyncio.create_task(
-            self._publish(event, snapshot)
+            self._enqueue(job_name, snapshot)
         )
 
-        self._publishing_tasks.add(task)
+        self._enqueue_tasks.add(task)
 
         def on_done(task: asyncio.Task):
-            self._publishing_tasks.discard(task)
+            self._enqueue_tasks.discard(task)
 
             if not task.cancelled():
                 exc = task.exception()
                 if exc is not None:
                     logger.error(
-                        "bus.publish_failed",
+                        "task_queue.enqueue_failed",
                         e=str(exc)
                     )
 
@@ -355,22 +354,22 @@ class TaskQueue[T]:
 
     async def _start(self):
         async with self._lifecycle_lock:
-            if self._running or self._listen_loop is not None:
+            if self._running or self._consumer_task is not None:
                 raise ValueError("Can not start task queue twice")
 
             try:
-                await self._event_log.start()
+                await self._job_log.start()
 
                 if self._on_startup is not None:
                     self._ctx = await self._on_startup()
                     self._context_initialized = True
 
-                self._listen_loop = asyncio.create_task(
-                    self._listen()
+                self._consumer_task = asyncio.create_task(
+                    self._consume()
                 )
 
-                # Do not admit publishers until recovery
-                # has finished enqueueing persisted events.
+                # Do not admit producers until recovery
+                # has finished enqueueing persisted jobs.
                 await self._recover()
 
                 self._running = True
@@ -386,17 +385,17 @@ class TaskQueue[T]:
                 raise
 
     async def _cancel_tasks(self):
-        if self._listen_loop is not None:
-            self._listen_loop.cancel()
+        if self._consumer_task is not None:
+            self._consumer_task.cancel()
 
             await asyncio.gather(
-                self._listen_loop,
+                self._consumer_task,
                 return_exceptions=True
             )
 
-            self._listen_loop = None
+            self._consumer_task = None
 
-        tasks = tuple(self._running_tasks)
+        tasks = tuple(self._worker_tasks)
 
         for task in tasks:
             task.cancel()
@@ -406,13 +405,13 @@ class TaskQueue[T]:
             return_exceptions=True
         )
 
-        self._running_tasks.clear()
+        self._worker_tasks.clear()
 
-        # Discard in-memory work. Unacknowledged events
+        # Discard in-memory work. Unacknowledged jobs
         # remain persisted and can be recovered on restart.
-        while not self._inbox.empty():
-            self._inbox.get_nowait()
-            self._inbox.task_done()
+        while not self._queue.empty():
+            self._queue.get_nowait()
+            self._queue.task_done()
 
     async def _cleanup(self):
         try:
@@ -427,15 +426,15 @@ class TaskQueue[T]:
             self._context_initialized = False
 
             try:
-                await self._event_log.stop()
+                await self._job_log.stop()
 
             finally:
                 self._semaphore = asyncio.Semaphore(
-                    self._max_concurrent_events
+                    self._max_concurrent_jobs
                 )
 
                 self._queue_slots = asyncio.BoundedSemaphore(
-                    self._inbox.maxsize
+                    self._queue.maxsize
                 )
 
     async def stop(self):
@@ -454,30 +453,30 @@ class TaskQueue[T]:
                     "Can not stop a task queue you haven't started"
                 )
 
-            # Close admission before waiting for publishers.
+            # Close admission before waiting for producers.
             self._running = False
 
             try:
                 await asyncio.gather(
-                    *tuple(self._publishing_tasks),
+                    *tuple(self._enqueue_tasks),
                     return_exceptions=True
                 )
 
-                # Detect listener failure rather than waiting
+                # Detect consumer failure rather than waiting
                 # indefinitely for a queue that cannot drain.
                 drain_task = asyncio.create_task(
-                    self._inbox.join()
+                    self._queue.join()
                 )
 
                 try:
                     await asyncio.wait(
-                        {drain_task, self._listen_loop},
+                        {drain_task, self._consumer_task},
                         return_when=asyncio.FIRST_COMPLETED
                     )
 
-                    if self._listen_loop.done():
+                    if self._consumer_task.done():
                         raise RuntimeError(
-                            "Task queue listener terminated unexpectedly"
+                            "Task queue consumer terminated unexpectedly"
                         )
 
                     await drain_task
@@ -492,7 +491,7 @@ class TaskQueue[T]:
                     )
 
                 await asyncio.gather(
-                    *tuple(self._running_tasks),
+                    *tuple(self._worker_tasks),
                     return_exceptions=True
                 )
 
@@ -503,9 +502,9 @@ class TaskQueue[T]:
                     await self._cleanup()
 
 
-def connect(bus: TaskQueue) -> Callable:
+def create_producer(queue: TaskQueue) -> Callable:
 
-    async def publisher(event: str, payload: dict) -> str:
-        return await bus.publish(event, payload)
+    async def producer(job_name: str, payload: dict) -> str:
+        return await queue.enqueue(job_name, payload)
 
-    return publisher
+    return producer

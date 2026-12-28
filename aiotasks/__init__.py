@@ -1,13 +1,13 @@
-from .event_log import EventLog
-from .task_queue import TaskQueue, connect, RetryPolicy
-from .task_runner import TaskRunner
+from .job_log import JobLog
+from .task_queue import TaskQueue, create_producer, RetryPolicy
+from .task_runner import TaskRunner 
 from .messaging import Inbox, create_inbox_publisher, InboxClosedError
 from .execution import Actor, VirtualThread
 
 __all__ = [
-    "EventLog",
+    "JobLog",
     "TaskQueue",
-    "connect",
+    "create_producer",
     "RetryPolicy",
     "TaskRunner",
     "Inbox",
