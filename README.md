@@ -35,7 +35,7 @@ import asyncio
 
 from pydantic import BaseModel
 
-from aiotasks import RetryPolicy, TaskQueue
+from aiotasks import RetryPolicy, SqliteJobLog, TaskQueue
 
 
 class WelcomeEmail(BaseModel):
@@ -43,7 +43,8 @@ class WelcomeEmail(BaseModel):
     name: str
 
 
-queue = TaskQueue(db_path="tasks.db")
+job_log = SqliteJobLog("tasks.db")
+queue = TaskQueue(job_log=job_log)
 
 
 @queue.job("email.welcome", WelcomeEmail, RetryPolicy(max_retries=3))
@@ -52,20 +53,53 @@ async def send_welcome(address: str, name: str):
 
 
 async def main():
-    await queue.start()
+    await job_log.start()
     try:
-        await queue.enqueue(
-            "email.welcome",
-            {"address": "ada@example.com", "name": "Ada"},
-        )
+        await queue.start()
+        try:
+            await queue.enqueue(
+                "email.welcome",
+                {"address": "ada@example.com", "name": "Ada"},
+            )
+        finally:
+            await queue.stop()  # waits for queued work to finish
     finally:
-        await queue.stop()  # waits for queued work to finish
+        await job_log.stop()
 
 
 asyncio.run(main())
 ```
 
 Handlers receive the payload fields as keyword arguments. Each job name has exactly one handler.
+
+## Job logs
+
+The job log stores the queue's jobs, dead letters, and idempotency keys. You create it and pass it to the queue. `SqliteJobLog` stores them in a SQLite file.
+
+**You own the log's lifecycle.** The queue never starts or stops it.
+
+- **Start the log first.** `queue.start()` raises `RuntimeError` if the log is not running.
+- **Stop the log last.** `queue.stop()` leaves the log open.
+- **Give each queue its own log.** On start, a queue recovers every stored job. Two queues on one log both recover the same jobs, so a job can run twice. A queue without a handler for a job name moves that job to the dead letters.
+
+### Other backends
+
+`JobLog` is a `typing.Protocol`. Any class with the same methods works, for example one that uses Postgres. It needs:
+
+| Method | Does |
+|---|---|
+| `running` (property) | `True` between `start()` and `stop()`. |
+| `start()`, `stop()` | Open and close the storage. |
+| `write(job_id, job_name, payload, idempotency_key=None)` | Stores a job and returns its id. With a key that is already stored, it stores nothing and returns the original job id. The key check and the insert must be atomic. |
+| `get_job_id(idempotency_key)` | Returns the job id stored for a key, or `None`. |
+| `cleanup_expired_keys(ttl)` | Deletes keys older than `ttl` seconds. |
+| `update(job_id, attempts, last_error)` | Records a failed attempt. |
+| `done(job_id)` | Deletes a finished job. |
+| `write_to_deadletter(job_id)` | Moves a job to the dead letters, atomically. |
+| `replay_deadletter(job_id)` | Moves a dead letter back to the jobs, atomically. Returns `(job_id, job_name, payload)`, or `None` if there is no such dead letter. |
+| `recover()` | Yields `(job_id, job_name, payload)` for every stored job. |
+
+`recover()` is a plain `def` in the protocol that returns an `AsyncIterator`. In your class, write it as an async generator: an `async def` that uses `yield`.
 
 ## Shared resources
 
@@ -155,7 +189,7 @@ Set `idempotency_key_ttl` longer than the longest outage you expect. A row left 
 
 | Option | Default | Meaning |
 |---|---|---|
-| `db_path` | required | Path to the SQLite file. |
+| `job_log` | required | A started [job log](#job-logs). |
 | `maxsize` | `100` | Most jobs waiting in memory. |
 | `max_concurrent_jobs` | `10` | Most jobs running at once. |
 | `job_timeout_seconds` | `5` | Time limit for each attempt. |
@@ -180,7 +214,7 @@ With the defaults, a job gets three attempts, with waits of 1s and 2s between th
 - **Attempts restart after a crash.** A recovered job gets its full number of attempts again.
 - **`start()` recovers first.** It loads all stored jobs into the queue before it accepts new ones. With a large backlog, it can take a while.
 - **`stop()` drains.** It waits for all queued jobs, including their retries, with no overall time limit.
-- **Use one process per database file.** Two queues on the same file can both run the same stored jobs. In a FastAPI app, do not use `uvicorn --workers 4`: each worker is a separate process with its own queue. Run a single worker.
+- **Use one queue per database file.** Two queues on the same file, in one process or in two, can both run the same stored jobs. In a FastAPI app, do not use `uvicorn --workers 4`: each worker is a separate process with its own queue. Run a single worker.
 - **Timeouts need `await`.** A handler that blocks the event loop cannot be timed out.
 
 ## Dead letters

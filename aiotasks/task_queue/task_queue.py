@@ -27,7 +27,7 @@ class TaskQueue[T]:
     def __init__(
         self,
         *,
-        db_path: str,
+        job_log: JobLog,
         maxsize: int = 100,
         job_timeout_seconds: float = 5,
         max_concurrent_jobs: int = 10,
@@ -58,7 +58,8 @@ class TaskQueue[T]:
             )
 
         self._queue = asyncio.Queue(maxsize=maxsize)
-
+        self._max_size = maxsize
+        self._max_concurrent_jobs = max_concurrent_jobs
         self._job_timeout_seconds = job_timeout_seconds
         self._admission_timeout_seconds = admission_timeout_seconds
         self._idempotency_key_ttl = idempotency_key_ttl
@@ -87,7 +88,7 @@ class TaskQueue[T]:
         self._worker_tasks: set[asyncio.Task] = set()
         self._enqueue_tasks: set[asyncio.Task] = set()
 
-        self._job_log = JobLog(path=db_path)
+        self._job_log = job_log
 
     @property
     def running(self) -> bool:
@@ -474,12 +475,14 @@ class TaskQueue[T]:
 
     async def _start(self):
         async with self._lifecycle_lock:
+
+            if not self._job_log.running:
+                raise RuntimeError("Can not start a task queue with an uninitialized log")
+
             if self._running or self._consumer_task is not None:
                 raise ValueError("Can not start task queue twice")
 
             try:
-                await self._job_log.start()
-
                 if self._on_startup is not None:
                     self._ctx = await self._on_startup()
                     self._context_initialized = True
@@ -558,18 +561,9 @@ class TaskQueue[T]:
         finally:
             self._ctx = None
             self._context_initialized = False
-
-            try:
-                await self._job_log.stop()
-
-            finally:
-                self._semaphore = asyncio.Semaphore(
-                    self._max_concurrent_jobs
-                )
-
-                self._queue_slots = asyncio.BoundedSemaphore(
-                    self._queue.maxsize
-                )
+            self._queue_slots = asyncio.BoundedSemaphore(self._max_size)
+            self._semaphore = asyncio.Semaphore(self._max_concurrent_jobs)
+                
 
     async def stop(self):
         task = asyncio.create_task(self._stop())

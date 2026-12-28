@@ -4,7 +4,9 @@ import aiosqlite
 import pytest
 from pydantic import BaseModel, ValidationError
 
-from aiotasks import JobLog, RetryPolicy, TaskQueue, create_producer
+from aiotasks import RetryPolicy, TaskQueue, create_producer
+from conftest import open_log
+from aiotasks.job_log import SqliteJobLog
 
 pytestmark = pytest.mark.asyncio
 
@@ -55,8 +57,8 @@ class Worker:
         self.seen.append(value)
 
 
-def make_queue(path, worker, **options):
-    queue = TaskQueue(db_path=path, **options)
+async def make_queue(path, worker, **options):
+    queue = TaskQueue(job_log=await open_log(path), **options)
     queue.job(
         'work',
         Payload,
@@ -71,7 +73,7 @@ def make_queue(path, worker, **options):
 async def test_duplicate_key_runs_job_twice(tmp_path):
     path = str(tmp_path / 'jobs.db')
     worker = Worker()
-    queue = make_queue(path, worker)
+    queue = await make_queue(path, worker)
     await queue.start()
     try:
         first = await queue.enqueue('work', {'value': 1}, idempotency_key='42')
@@ -92,7 +94,7 @@ async def test_duplicate_key_runs_job_twice(tmp_path):
 async def test_duplicate_after_success_runs_again(tmp_path):
     path = str(tmp_path / 'jobs.db')
     worker = Worker()
-    queue = make_queue(path, worker)
+    queue = await make_queue(path, worker)
     await queue.start()
     try:
         first = await queue.enqueue('work', {'value': 1}, idempotency_key='42')
@@ -115,7 +117,7 @@ async def test_duplicate_after_success_runs_again(tmp_path):
 async def test_duplicate_after_restart_runs_again(tmp_path):
     path = str(tmp_path / 'jobs.db')
     worker = Worker()
-    queue = make_queue(path, worker)
+    queue = await make_queue(path, worker)
 
     await queue.start()
     first = await queue.enqueue('work', {'value': 1}, idempotency_key='42')
@@ -138,7 +140,7 @@ async def test_duplicate_of_dead_letter_runs_again(tmp_path):
     path = str(tmp_path / 'jobs.db')
     worker = Worker()
     worker.fail = True
-    queue = make_queue(path, worker)
+    queue = await make_queue(path, worker)
     await queue.start()
     try:
         first = await queue.enqueue('work', {'value': 1}, idempotency_key='42')
@@ -163,7 +165,7 @@ async def test_duplicate_of_dead_letter_runs_again(tmp_path):
 async def test_concurrent_duplicates_run_job_more_than_once(tmp_path):
     path = str(tmp_path / 'jobs.db')
     worker = Worker()
-    queue = make_queue(path, worker)
+    queue = await make_queue(path, worker)
     await queue.start()
     try:
         results = await asyncio.gather(
@@ -186,7 +188,7 @@ async def test_concurrent_duplicates_run_job_more_than_once(tmp_path):
 async def test_producer_drops_the_key(tmp_path):
     path = str(tmp_path / 'jobs.db')
     worker = Worker()
-    queue = make_queue(path, worker)
+    queue = await make_queue(path, worker)
     enqueue = create_producer(queue)
     await queue.start()
     try:
@@ -206,7 +208,7 @@ async def test_producer_drops_the_key(tmp_path):
 async def test_unkeyed_jobs_are_deduplicated(tmp_path):
     path = str(tmp_path / 'jobs.db')
     worker = Worker()
-    queue = make_queue(path, worker)
+    queue = await make_queue(path, worker)
     await queue.start()
     try:
         first = await queue.enqueue('work', {'value': 1})
@@ -224,7 +226,7 @@ async def test_unkeyed_jobs_are_deduplicated(tmp_path):
 async def test_different_keys_are_deduplicated(tmp_path):
     path = str(tmp_path / 'jobs.db')
     worker = Worker()
-    queue = make_queue(path, worker)
+    queue = await make_queue(path, worker)
     await queue.start()
     try:
         await queue.enqueue('work', {'value': 1}, idempotency_key='a')
@@ -238,7 +240,7 @@ async def test_different_keys_are_deduplicated(tmp_path):
 async def test_invalid_payload_burns_the_key(tmp_path):
     path = str(tmp_path / 'jobs.db')
     worker = Worker()
-    queue = make_queue(path, worker)
+    queue = await make_queue(path, worker)
     await queue.start()
     try:
         with pytest.raises(ValidationError):
@@ -258,7 +260,7 @@ async def test_invalid_payload_burns_the_key(tmp_path):
 
 async def test_failed_job_insert_leaves_an_orphan_key(tmp_path):
     path = str(tmp_path / 'jobs.db')
-    log = JobLog(path)
+    log = SqliteJobLog(path)
     await log.start()
     try:
         async with aiosqlite.connect(path, isolation_level=None) as db:
@@ -284,7 +286,7 @@ async def test_failed_job_insert_leaves_an_orphan_key(tmp_path):
 async def test_duplicates_leak_queue_slots(tmp_path):
     path = str(tmp_path / 'jobs.db')
     worker = Worker()
-    queue = make_queue(
+    queue = await make_queue(
         path,
         worker,
         maxsize=1,
@@ -326,7 +328,7 @@ async def test_duplicates_leak_queue_slots(tmp_path):
 async def test_duplicate_times_out_on_a_full_queue(tmp_path):
     path = str(tmp_path / 'jobs.db')
     worker = Worker()
-    queue = make_queue(
+    queue = await make_queue(
         path,
         worker,
         maxsize=1,
@@ -369,11 +371,11 @@ async def test_duplicate_times_out_on_a_full_queue(tmp_path):
 @pytest.mark.parametrize('ttl', [0, -1])
 async def test_non_positive_ttl_is_accepted(tmp_path, ttl):
     with pytest.raises(ValueError):
-        TaskQueue(db_path=str(tmp_path / 'jobs.db'), idempotency_key_ttl=ttl)
+        TaskQueue(job_log=await open_log(str(tmp_path / 'jobs.db')), idempotency_key_ttl=ttl)
 
 
 async def test_default_ttl_is_shorter_than_a_day(tmp_path):
-    queue = TaskQueue(db_path=str(tmp_path / 'jobs.db'))
+    queue = TaskQueue(job_log=await open_log(str(tmp_path / 'jobs.db')))
     assert queue._idempotency_key_ttl >= 24 * 60 * 60, (
         'The default key lifetime is shorter than a day. A worker that is down for a few hours '
         'comes back to expired keys and runs every unmarked outbox row again.'
@@ -382,7 +384,7 @@ async def test_default_ttl_is_shorter_than_a_day(tmp_path):
 
 async def test_cleanup_deletes_fresh_keys(tmp_path):
     path = str(tmp_path / 'jobs.db')
-    log = JobLog(path)
+    log = SqliteJobLog(path)
     await log.start()
     try:
         await log.write('a', 'work', '{}', 'old')
@@ -405,7 +407,7 @@ async def test_cleanup_deletes_fresh_keys(tmp_path):
 async def test_expired_key_still_blocks_new_jobs(tmp_path):
     path = str(tmp_path / 'jobs.db')
     worker = Worker()
-    queue = make_queue(path, worker, idempotency_key_ttl=0.05)
+    queue = await make_queue(path, worker, idempotency_key_ttl=0.05)
     await queue.start()
     try:
         first = await queue.enqueue('work', {'value': 1}, idempotency_key='42')
@@ -427,7 +429,7 @@ async def test_expired_key_still_blocks_new_jobs(tmp_path):
 
 async def test_one_cleanup_failure_stops_cleanup_forever(tmp_path):
     path = str(tmp_path / 'jobs.db')
-    queue = make_queue(path, Worker(), idempotency_key_ttl=0.05)
+    queue = await make_queue(path, Worker(), idempotency_key_ttl=0.05)
     await queue.start()
     try:
         real_cleanup = queue._job_log.cleanup_expired_keys
@@ -458,7 +460,7 @@ async def test_one_cleanup_failure_stops_cleanup_forever(tmp_path):
 
 async def test_failing_cleanup_retries_without_sleeping(tmp_path):
     path = str(tmp_path / 'jobs.db')
-    queue = make_queue(path, Worker(), idempotency_key_ttl=0.1)
+    queue = await make_queue(path, Worker(), idempotency_key_ttl=0.1)
     await queue.start()
     calls = 0
     try:
@@ -480,7 +482,7 @@ async def test_failing_cleanup_retries_without_sleeping(tmp_path):
 
 async def test_stop_leaves_cleanup_running(tmp_path):
     path = str(tmp_path / 'jobs.db')
-    queue = make_queue(path, Worker(), idempotency_key_ttl=0.02)
+    queue = await make_queue(path, Worker(), idempotency_key_ttl=0.02)
     calls = 0
 
     await queue.start()

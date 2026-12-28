@@ -4,7 +4,9 @@ import aiosqlite
 import pytest
 from pydantic import BaseModel
 
-from aiotasks import JobLog, RetryPolicy, TaskQueue
+from aiotasks import RetryPolicy, TaskQueue
+from conftest import open_log
+from aiotasks.job_log import SqliteJobLog
 
 pytestmark = pytest.mark.asyncio
 
@@ -55,8 +57,8 @@ class Worker:
         self.seen.append(value)
 
 
-def make_queue(path, worker, retries=1, **options):
-    queue = TaskQueue(db_path=path, **options)
+async def make_queue(path, worker, retries=1, **options):
+    queue = TaskQueue(job_log=await open_log(path), **options)
     queue.job(
         'work',
         Payload,
@@ -81,7 +83,7 @@ async def make_dead_letter(queue, path, value=1):
 async def test_replayed_job_never_runs(tmp_path):
     path = str(tmp_path / 'jobs.db')
     worker = Worker()
-    queue = make_queue(path, worker)
+    queue = await make_queue(path, worker)
     await queue.start()
     try:
         job_id = await make_dead_letter(queue, path, value=7)
@@ -106,7 +108,7 @@ async def test_replayed_job_never_runs(tmp_path):
 async def test_replay_returns_a_different_job_id(tmp_path):
     path = str(tmp_path / 'jobs.db')
     worker = Worker()
-    queue = make_queue(path, worker)
+    queue = await make_queue(path, worker)
     await queue.start()
     try:
         job_id = await make_dead_letter(queue, path)
@@ -125,7 +127,7 @@ async def test_replay_returns_a_different_job_id(tmp_path):
 async def test_replay_creates_a_second_job_row(tmp_path):
     path = str(tmp_path / 'jobs.db')
     worker = Worker()
-    queue = make_queue(path, worker)
+    queue = await make_queue(path, worker)
     await queue.start()
     try:
         job_id = await make_dead_letter(queue, path)
@@ -149,7 +151,7 @@ async def test_replay_creates_a_second_job_row(tmp_path):
 async def test_replayed_job_does_not_get_its_full_attempts_again(tmp_path):
     path = str(tmp_path / 'jobs.db')
     worker = Worker()
-    queue = make_queue(path, worker, retries=2)
+    queue = await make_queue(path, worker, retries=2)
     await queue.start()
     try:
         job_id = await make_dead_letter(queue, path)
@@ -173,7 +175,7 @@ async def test_replayed_job_does_not_get_its_full_attempts_again(tmp_path):
 async def test_replay_that_fails_again_is_lost(tmp_path):
     path = str(tmp_path / 'jobs.db')
     worker = Worker()
-    queue = make_queue(path, worker)
+    queue = await make_queue(path, worker)
     await queue.start()
     try:
         job_id = await make_dead_letter(queue, path)
@@ -203,7 +205,7 @@ async def test_replay_that_fails_again_is_lost(tmp_path):
 
 async def test_replay_of_unknown_id_does_not_raise_lookup_error(tmp_path):
     path = str(tmp_path / 'jobs.db')
-    queue = make_queue(path, Worker())
+    queue = await make_queue(path, Worker())
     await queue.start()
     try:
         with pytest.raises(LookupError):
@@ -215,7 +217,7 @@ async def test_replay_of_unknown_id_does_not_raise_lookup_error(tmp_path):
 async def test_second_replay_of_same_id_runs_job_twice(tmp_path):
     path = str(tmp_path / 'jobs.db')
     worker = Worker()
-    queue = make_queue(path, worker)
+    queue = await make_queue(path, worker)
     await queue.start()
     try:
         job_id = await make_dead_letter(queue, path, value=3)
@@ -235,7 +237,7 @@ async def test_second_replay_of_same_id_runs_job_twice(tmp_path):
 async def test_concurrent_replays_of_same_id_run_job_twice(tmp_path):
     path = str(tmp_path / 'jobs.db')
     worker = Worker()
-    queue = make_queue(path, worker)
+    queue = await make_queue(path, worker)
     await queue.start()
     try:
         job_id = await make_dead_letter(queue, path, value=5)
@@ -262,7 +264,7 @@ async def test_missing_id_replays_shrink_queue_capacity(tmp_path):
     path = str(tmp_path / 'jobs.db')
     worker = Worker()
     worker.fail = False
-    queue = make_queue(path, worker, maxsize=1, admission_timeout_seconds=0.05)
+    queue = await make_queue(path, worker, maxsize=1, admission_timeout_seconds=0.05)
     await queue.start()
     try:
         for _ in range(3):
@@ -283,7 +285,7 @@ async def test_missing_id_replays_grow_queue_capacity(tmp_path):
     path = str(tmp_path / 'jobs.db')
     worker = Worker()
     worker.fail = False
-    queue = make_queue(
+    queue = await make_queue(
         path,
         worker,
         maxsize=1,
@@ -322,7 +324,7 @@ async def test_missing_id_replays_grow_queue_capacity(tmp_path):
 async def test_replay_on_stopped_queue_moves_the_dead_letter(tmp_path):
     path = str(tmp_path / 'jobs.db')
     worker = Worker()
-    queue = make_queue(path, worker)
+    queue = await make_queue(path, worker)
     await queue.start()
     job_id = await make_dead_letter(queue, path)
     await asyncio.wait_for(queue.stop(), LIMIT)
@@ -340,7 +342,7 @@ async def test_replay_on_stopped_queue_moves_the_dead_letter(tmp_path):
 async def test_replay_racing_stop_loses_the_job(tmp_path):
     path = str(tmp_path / 'jobs.db')
     worker = Worker()
-    queue = make_queue(path, worker)
+    queue = await make_queue(path, worker)
     await queue.start()
     job_id = await make_dead_letter(queue, path, value=9)
     worker.fail = False
@@ -361,7 +363,7 @@ async def test_replay_racing_stop_loses_the_job(tmp_path):
 async def test_replay_timeout_on_full_queue_moves_the_row_anyway(tmp_path):
     path = str(tmp_path / 'jobs.db')
     worker = Worker()
-    queue = make_queue(
+    queue = await make_queue(
         path,
         worker,
         maxsize=1,
@@ -398,7 +400,7 @@ async def test_replay_timeout_on_full_queue_moves_the_row_anyway(tmp_path):
 async def test_cancelled_caller_aborts_the_replay(tmp_path):
     path = str(tmp_path / 'jobs.db')
     worker = Worker()
-    queue = make_queue(
+    queue = await make_queue(
         path,
         worker,
         maxsize=1,
@@ -435,7 +437,7 @@ async def test_cancelled_caller_aborts_the_replay(tmp_path):
 
 async def test_handler_can_replay_on_its_own_queue(tmp_path):
     path = str(tmp_path / 'jobs.db')
-    queue = TaskQueue(db_path=path)
+    queue = TaskQueue(job_log=await open_log(path))
     errors = []
 
     @queue.job('replayer', Payload, RetryPolicy(max_retries=1, delay_seconds=0))
@@ -463,13 +465,13 @@ async def test_handler_can_replay_on_its_own_queue(tmp_path):
 async def test_job_moved_before_a_crash_is_never_recovered(tmp_path):
     path = str(tmp_path / 'jobs.db')
     worker = Worker()
-    queue = make_queue(path, worker)
+    queue = await make_queue(path, worker)
     await queue.start()
     job_id = await make_dead_letter(queue, path, value=4)
     await asyncio.wait_for(queue.stop(), LIMIT)
 
     # The process dies after the move commits but before the row is queued.
-    log = JobLog(path)
+    log = SqliteJobLog(path)
     await log.start()
     try:
         assert await log.replay_deadletter(job_id) is not None

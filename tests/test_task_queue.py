@@ -4,6 +4,8 @@ import aiosqlite
 import pytest
 from pydantic import BaseModel, ValidationError
 from aiotasks import *
+from conftest import open_log
+from aiotasks.job_log import SqliteJobLog
 
 pytestmark = pytest.mark.asyncio
 
@@ -20,7 +22,7 @@ async def rows(path, table='jobs'):
 
 async def test_restart_and_success(tmp_path):
     path = str(tmp_path / 'jobs.db')
-    q = TaskQueue(db_path=path)
+    q = TaskQueue(job_log=await open_log(path))
     seen = []
 
     @q.job('work', Payload, RetryPolicy(delay_seconds=0))
@@ -37,7 +39,7 @@ async def test_restart_and_success(tmp_path):
 
 async def test_retry_success(tmp_path):
     path = str(tmp_path / 'jobs.db')
-    q = TaskQueue(db_path=path)
+    q = TaskQueue(job_log=await open_log(path))
     attempts = 0
 
     @q.job('work', Payload, RetryPolicy(delay_seconds=0))
@@ -58,7 +60,7 @@ async def test_retry_success(tmp_path):
 
 async def test_exhausted_metadata_and_concurrent_deadletters(tmp_path):
     path = str(tmp_path / 'jobs.db')
-    q = TaskQueue(db_path=path, max_concurrent_jobs=4)
+    q = TaskQueue(job_log=await open_log(path), max_concurrent_jobs=4)
     attempts = {}
 
     @q.job('work', Payload, RetryPolicy(delay_seconds=0))
@@ -75,7 +77,7 @@ async def test_exhausted_metadata_and_concurrent_deadletters(tmp_path):
 
 async def test_timeout_retried(tmp_path):
     path = str(tmp_path / 'jobs.db')
-    q = TaskQueue(db_path=path, job_timeout_seconds=.02)
+    q = TaskQueue(job_log=await open_log(path), job_timeout_seconds=.02)
     count = 0
 
     @q.job('work', Payload, RetryPolicy(delay_seconds=.03))
@@ -94,13 +96,13 @@ async def test_timeout_retried(tmp_path):
 
 async def test_recovery_and_invalid_jobs(tmp_path):
     path = str(tmp_path / 'jobs.db')
-    log = JobLog(path)
+    log = SqliteJobLog(path)
     await log.start()
     await log.write('valid', 'work', '{"value": 4}')
     await log.write('invalid', 'work', '{}')
     await log.write('unknown', 'missing', '{}')
     await log.stop()
-    q = TaskQueue(db_path=path, maxsize=1, max_concurrent_jobs=1)
+    q = TaskQueue(job_log=await open_log(path), maxsize=1, max_concurrent_jobs=1)
     seen = []
 
     @q.job('work', Payload, RetryPolicy(delay_seconds=0))
@@ -118,7 +120,7 @@ async def test_recovery_and_invalid_jobs(tmp_path):
 
 async def test_deadletter_rollback_preserves_job(tmp_path):
     path = str(tmp_path / 'jobs.db')
-    log = JobLog(path)
+    log = SqliteJobLog(path)
     await log.start()
     try:
         await log.write('a', 'work', '{}')
@@ -136,7 +138,7 @@ async def test_deadletter_rollback_preserves_job(tmp_path):
 
 async def test_backpressure_and_drain(tmp_path):
     path = str(tmp_path / 'jobs.db')
-    q = TaskQueue(db_path=path, maxsize=1, max_concurrent_jobs=1,
+    q = TaskQueue(job_log=await open_log(path), maxsize=1, max_concurrent_jobs=1,
                   admission_timeout_seconds=.05)
     entered = asyncio.Event()
     release = asyncio.Event()
@@ -164,7 +166,7 @@ async def test_backpressure_and_drain(tmp_path):
 
 
 async def test_startup_failure_and_restart(tmp_path):
-    q = TaskQueue(db_path=str(tmp_path / 'jobs.db'))
+    q = TaskQueue(job_log=await open_log(str(tmp_path / 'jobs.db')))
     @q.on_startup
     async def startup():
         raise RuntimeError('startup failed')
@@ -175,3 +177,81 @@ async def test_startup_failure_and_restart(tmp_path):
         return None
     await q.start()
     await q.stop()
+
+
+# --- Injected job log -------------------------------------------------
+
+
+async def test_queue_starts_on_an_unstarted_log(tmp_path):
+    q = TaskQueue(job_log=SqliteJobLog(str(tmp_path / 'jobs.db')))
+    with pytest.raises(RuntimeError):
+        await q.start()
+    assert not q.running, (
+        'The queue started on a log with no connection. The first enqueue '
+        'fails deep inside the log, far from the real mistake.'
+    )
+
+
+async def test_queue_stop_closes_the_callers_log(tmp_path):
+    log = await open_log(str(tmp_path / 'jobs.db'))
+    q = TaskQueue(job_log=log)
+    await q.start()
+    await asyncio.wait_for(q.stop(), 5)
+    assert log.running, (
+        'Stopping the queue closed a log the caller owns. The caller can no longer '
+        'use the log, and its own stop() closes a log that is already closed.'
+    )
+
+
+class FailingRecovery:
+    """Delegates to a real log. recover() raises after some rows while fail_after is set."""
+
+    def __init__(self, log, fail_after):
+        self._log = log
+        self.fail_after = fail_after
+
+    def __getattr__(self, name):
+        return getattr(self._log, name)
+
+    async def recover(self):
+        count = 0
+        async for row in self._log.recover():
+            if count == self.fail_after:
+                raise RuntimeError('recovery failed')
+            count += 1
+            yield row
+
+
+async def test_failed_start_leaks_queue_slots(tmp_path):
+    path = str(tmp_path / 'jobs.db')
+    log = await open_log(path)
+    for i in range(4):
+        await log.write(f'job-{i}', 'work', '{"value": %d}' % i)
+
+    job_log = FailingRecovery(log, fail_after=3)
+    q = TaskQueue(job_log=job_log, maxsize=2, max_concurrent_jobs=1)
+    hold = True
+    seen = []
+
+    @q.job('work', Payload, RetryPolicy(delay_seconds=0))
+    async def work(value):
+        if hold:
+            await asyncio.Event().wait()  # keep the only worker busy
+        seen.append(value)
+
+    # Recovery fills both slots, then fails. The queued rows are discarded.
+    with pytest.raises(RuntimeError, match='recovery failed'):
+        await asyncio.wait_for(q.start(), 5)
+
+    # start() shields itself, so a timeout can not stop a blocked restart.
+    # Check the slots first, so a leak fails the test instead of hanging it.
+    assert not q._queue_slots.locked(), (
+        'The failed start discarded queued rows without freeing their slots. '
+        'The restart has no slots left, so recovery blocks and start() never returns.'
+    )
+
+    hold = False
+    job_log.fail_after = None
+    await asyncio.wait_for(q.start(), 5)
+    await asyncio.wait_for(q.stop(), 5)
+    assert sorted(seen) == [0, 1, 2, 3], 'Some recovered jobs never ran after the restart.'

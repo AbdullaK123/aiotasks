@@ -1,10 +1,16 @@
+from collections.abc import AsyncIterator
 import aiosqlite
 
 
-class JobLog:
+class SqliteJobLog:
     def __init__(self, path: str):
         self._path = path
+        self._running = False
         self._db: aiosqlite.Connection | None = None
+
+    @property
+    def running(self) -> bool:
+        return self._running
 
     async def start(self):
         self._db = await aiosqlite.connect(self._path, isolation_level=None)
@@ -15,6 +21,7 @@ class JobLog:
             await self._db.execute("BEGIN IMMEDIATE")
             await self._initialize_schema(self._db)
             await self._db.commit()
+            self._running = True
         except BaseException:
             try:
                 await self._db.rollback()
@@ -179,7 +186,7 @@ class JobLog:
         ):
             pass
 
-    async def recover(self):
+    async def recover(self) -> AsyncIterator[tuple[str, str, str]]:
         last_rowid = 0
         while True:
             async with self._db.execute("""
@@ -197,3 +204,4 @@ class JobLog:
         if self._db is not None:
             await self._db.close()
             self._db = None
+            self._running = False
