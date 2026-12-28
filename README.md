@@ -109,6 +109,46 @@ await enqueue("email.welcome", {"address": "ada@example.com", "name": "Ada"})
 | `TimeoutError` | The queue stayed full for `admission_timeout_seconds`. |
 | `RuntimeError` | A handler enqueued on its own queue, or the consumer has stopped. |
 
+### Idempotency keys
+
+Pass `idempotency_key` to make a retried `enqueue()` safe:
+
+```python
+job_id = await queue.enqueue(
+    "email.welcome",
+    {"address": "ada@example.com", "name": "Ada"},
+    idempotency_key="signup-1234",
+)
+```
+
+The first call with a key stores the job. Every later call with the same key returns the **original job ID** and stores nothing. The second job never runs.
+
+- **The key outlives the job.** A duplicate is caught while the job waits, after it succeeds, after it becomes a dead letter, and after a restart.
+- **Racing calls are safe.** If several calls with one key arrive at once, exactly one stores a job. All of them get its ID.
+- **A duplicate needs no queue space.** It returns its ID even when the queue is full.
+- **The payload of a duplicate is ignored.** The original payload is the one that runs.
+- **A rejected call does not use up the key.** If validation fails, you can retry with the same key.
+- **Keys expire.** A key blocks duplicates for at least `idempotency_key_ttl` seconds, 24 hours by default. A cleanup task deletes expired keys at `start()` and then once per TTL, so a key can live up to twice the TTL. Once its key is deleted, the same key creates a new job.
+- **Keys stop duplicate enqueues, not duplicate runs.** Delivery is still [at least once](#delivery-guarantees). If the process dies after a handler finishes but before the job is removed, the handler runs again. Keep handlers idempotent.
+
+`create_producer(queue)` passes `idempotency_key` through.
+
+#### Example: an outbox poller
+
+An API process writes pending work to an `outbox` table in its own database. A worker process polls that table with a `TaskRunner` task and hands each row to the queue. The two processes share only the outbox database.
+
+```python
+@runner.task("outbox", interval=1)
+async def poll_outbox(db):
+    for row in await db.fetch_unsent_outbox_rows():
+        await queue.enqueue(row.job_name, row.payload, idempotency_key=str(row.id))
+        await db.mark_outbox_row_sent(row.id)
+```
+
+Enqueue first, then mark the row. If the worker crashes between the two steps, the next poll enqueues the row again, and the key turns that into a no-op. The other order loses the job.
+
+Set `idempotency_key_ttl` longer than the longest outage you expect. A row left unmarked by a crash must still be caught when the worker comes back.
+
 ## Configuration
 
 `TaskQueue` takes keyword arguments only:
@@ -120,6 +160,7 @@ await enqueue("email.welcome", {"address": "ada@example.com", "name": "Ada"})
 | `max_concurrent_jobs` | `10` | Most jobs running at once. |
 | `job_timeout_seconds` | `5` | Time limit for each attempt. |
 | `admission_timeout_seconds` | `5` | How long `enqueue()` waits for space. |
+| `idempotency_key_ttl` | `86400` (24 hours) | How long a key blocks duplicates, in seconds. |
 
 `RetryPolicy`:
 
