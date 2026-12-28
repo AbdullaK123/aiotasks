@@ -52,6 +52,13 @@ class JobLog:
                 died_at REAL DEFAULT (unixepoch('subsec'))
             )
         """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS idempotency_keys (
+                key TEXT PRIMARY KEY,
+                job_id TEXT NOT NULL,
+                created_at REAL DEFAULT (unixepoch('subsec'))
+            )
+        """)
 
         for table in ("jobs", "dead_letters"):
             async with db.execute(f"PRAGMA table_info({table})") as cursor:
@@ -63,12 +70,62 @@ class JobLog:
             if "error" not in columns:
                 await db.execute(f"ALTER TABLE {table} ADD COLUMN error TEXT")
 
-    async def write(self, job_id: str, job_name: str, payload: str):
-        async with self._db.execute(
-            "INSERT INTO jobs (id, job_name, payload) VALUES (?, ?, ?)",
-            (job_id, job_name, payload),
-        ):
+    async def cleanup_expired_keys(
+        self,
+        ttl: int
+    ):
+        async with self._db.execute("DELETE FROM idempotency_keys WHERE created_at < unixepoch('subsec') - ?", (ttl,)):
             pass
+
+    async def get_job_id(
+        self,
+        idempotency_key: str
+    ) -> str | None:
+        result = await self._db.execute_fetchall(
+            "SELECT job_id FROM idempotency_keys WHERE key = ?",
+            (idempotency_key,)
+        )
+        if len(result) == 0:
+            return None
+        return result[0][0]
+
+    async def write(
+        self, 
+        job_id: str, 
+        job_name: str, 
+        payload: str,
+        idempotency_key: str | None = None
+    ) -> str:
+        async with aiosqlite.connect(self._path, isolation_level=None) as db:
+            await db.execute("PRAGMA synchronous=FULL")
+            try:
+                await db.execute("BEGIN IMMEDIATE")
+                if idempotency_key is not None:
+                    try:
+                        await db.execute(
+                            """
+                            INSERT INTO idempotency_keys (key, job_id) 
+                            VALUES (?, ?)
+                            """,
+                            (idempotency_key, job_id)
+                        )
+                    except aiosqlite.IntegrityError:
+                        await db.rollback()
+                        result = await db.execute_fetchall(
+                            "SELECT job_id FROM idempotency_keys WHERE key = ?",
+                            (idempotency_key,)
+                        )
+                        assert len(result) > 0
+                        return result[0][0]
+                await db.execute(
+                    "INSERT INTO jobs (id, job_name, payload) VALUES (?, ?, ?)",
+                    (job_id, job_name, payload),
+                )
+                await db.commit()
+                return job_id
+            except BaseException:
+                await db.rollback()
+                raise
 
     async def done(self, job_id: str):
         async with self._db.execute("DELETE FROM jobs WHERE id = ?", (job_id,)):

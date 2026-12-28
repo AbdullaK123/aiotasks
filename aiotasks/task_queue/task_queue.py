@@ -1,3 +1,4 @@
+from asyncio import CancelledError
 import asyncio
 import uuid
 from tenacity import retry, stop_after_attempt, wait_exponential, RetryCallState, RetryError
@@ -21,7 +22,6 @@ class RegisteredJob:
     payload_schema: type[BaseModel]
     retry_policy: RetryPolicy
 
-
 class TaskQueue[T]:
 
     def __init__(
@@ -31,7 +31,8 @@ class TaskQueue[T]:
         maxsize: int = 100,
         job_timeout_seconds: float = 5,
         max_concurrent_jobs: int = 10,
-        admission_timeout_seconds: float = 5
+        admission_timeout_seconds: float = 5,
+        idempotency_key_ttl: float = 24.0 * 60.0 * 60.0
     ):
         if maxsize < 1:
             raise ValueError("maxsize must be positive")
@@ -51,11 +52,16 @@ class TaskQueue[T]:
                 "admission_timeout_seconds must be positive"
             )
 
+        if idempotency_key_ttl <= 0:
+            raise ValueError(
+                "idempotency_key_ttl must be positive"
+            )
+
         self._queue = asyncio.Queue(maxsize=maxsize)
 
         self._job_timeout_seconds = job_timeout_seconds
         self._admission_timeout_seconds = admission_timeout_seconds
-
+        self._idempotency_key_ttl = idempotency_key_ttl
         self._max_concurrent_jobs = max_concurrent_jobs
         self._semaphore = asyncio.Semaphore(
             max_concurrent_jobs
@@ -76,6 +82,7 @@ class TaskQueue[T]:
 
         self._running = False
         self._consumer_task: asyncio.Task | None = None
+        self._cleanup_task: asyncio.Task | None = None
 
         self._worker_tasks: set[asyncio.Task] = set()
         self._enqueue_tasks: set[asyncio.Task] = set()
@@ -210,6 +217,17 @@ class TaskQueue[T]:
         self._worker_tasks.add(task)
         task.add_done_callback(self._worker_tasks.discard)
 
+    async def _handle_cleanup(self):
+        try:
+            await self._job_log.cleanup_expired_keys(self._idempotency_key_ttl)
+        except Exception:
+            logger.exception("task_queue.cleanup_loop.error")
+
+    async def _cleanup_loop(self):
+        while True:
+            await self._handle_cleanup()
+            await asyncio.sleep(self._idempotency_key_ttl)
+
     async def _consume(self):
         while True:
             # Acquire execution capacity before removing work
@@ -298,7 +316,19 @@ class TaskQueue[T]:
                 self._queue_slots.release()
 
 
-    async def _enqueue(self, job_name: str, payload: str) -> str:
+    async def _enqueue(
+        self, 
+        job_name: str, 
+        payload: str,
+        idempotency_key: str | None = None
+    ) -> str:
+
+        if (
+            (idempotency_key is not None) 
+            and ((stored := await self._job_log.get_job_id(idempotency_key)) is not None)
+        ):
+            return stored
+
         async with asyncio.timeout(
             self._admission_timeout_seconds
         ):
@@ -309,14 +339,24 @@ class TaskQueue[T]:
         try:
             if self._consumer_task is None or self._consumer_task.done():
                 raise RuntimeError("Task queue consumer is unavailable")
-
+                
             job_id = uuid.uuid4().hex
 
-            await self._job_log.write(
-                job_id=job_id,
-                job_name=job_name,
-                payload=payload
-            )
+            if idempotency_key is not None:
+                stored = await self._job_log.write(
+                    job_id=job_id,
+                    job_name=job_name,
+                    payload=payload,
+                    idempotency_key=idempotency_key
+                )
+                if job_id != stored:
+                    return stored
+            else:
+                await self._job_log.write(
+                    job_id=job_id,
+                    job_name=job_name,
+                    payload=payload,
+                )
 
             self._queue.put_nowait(
                 (job_id, job_name, payload)
@@ -368,7 +408,13 @@ class TaskQueue[T]:
         # the persistence/enqueue sequence.
         return await asyncio.shield(task)      
 
-    async def enqueue(self, job_name: str, payload: dict) -> str:
+    async def enqueue(
+        self, 
+        job_name: str, 
+        payload: dict,
+        idempotency_key: str | None = None
+    ) -> str:
+
         if not self.running:
             raise ValueError(
                 "Can not enqueue jobs on a queue that is not running"
@@ -395,7 +441,7 @@ class TaskQueue[T]:
         )
 
         task = asyncio.create_task(
-            self._enqueue(job_name, snapshot)
+            self._enqueue(job_name, snapshot, idempotency_key)
         )
 
         self._enqueue_tasks.add(task)
@@ -441,6 +487,9 @@ class TaskQueue[T]:
                 self._consumer_task = asyncio.create_task(
                     self._consume()
                 )
+                self._cleanup_task = asyncio.create_task(
+                    self._cleanup_loop()
+                )
 
                 # Do not admit producers until recovery
                 # has finished enqueueing persisted jobs.
@@ -459,6 +508,17 @@ class TaskQueue[T]:
                 raise
 
     async def _cancel_tasks(self):
+
+        if self._cleanup_task is not None:
+            self._cleanup_task.cancel()
+
+            await asyncio.gather(
+                self._cleanup_task,
+                return_exceptions=True
+            )
+
+            self._cleanup_task = None
+
         if self._consumer_task is not None:
             self._consumer_task.cancel()
 
@@ -578,8 +638,12 @@ class TaskQueue[T]:
 
 def create_producer(queue: TaskQueue) -> Callable:
 
-    async def producer(job_name: str, payload: dict) -> str:
-        return await queue.enqueue(job_name, payload)
+    async def producer(
+        job_name: str, 
+        payload: dict,
+        idempotency_key: str | None = None
+    ) -> str:
+        return await queue.enqueue(job_name, payload, idempotency_key)
 
     return producer
 
