@@ -5,7 +5,7 @@ A small background task queue for `asyncio`. It runs inside your process and sto
 - **Durable:** `enqueue()` returns only after the job is on disk.
 - **Typed:** Pydantic validates every payload.
 - **Retries:** exponential backoff, set per job name.
-- **Dead letters:** jobs that exhaust their attempts move to a separate table.
+- **Dead letters:** jobs that exhaust their attempts move to a separate table. You can replay them.
 - **Bounded:** limits on queue size and concurrency give you backpressure.
 
 It needs no broker and no separate worker process.
@@ -150,13 +150,44 @@ A job moves to the `dead_letters` table when:
 - its stored payload no longer matches the schema, or
 - its job name no longer has a handler.
 
-There is no replay API. Inspect the table with SQL:
+Inspect the table with SQL:
 
 ```sql
 SELECT id, job_name, payload, error, attempts, datetime(died_at, 'unixepoch')
 FROM dead_letters
 ORDER BY died_at DESC;
 ```
+
+### Replay
+
+After you fix the cause, put a dead letter back on the queue with its ID:
+
+```python
+job_id = await queue.replay_deadletter("3f2a9c...")
+```
+
+Replay moves the row from `dead_letters` back to `jobs` in one transaction, then queues it. The job keeps its ID and payload. It gets a fresh set of attempts. If it fails again, it returns to `dead_letters` with the new error.
+
+`create_deadletter_replayer(queue)` returns a plain `replay` function. Pass it to code that should replay but not control the queue, such as an admin endpoint:
+
+```python
+replay = create_deadletter_replayer(queue)
+await replay("3f2a9c...")
+```
+
+`replay_deadletter()` raises:
+
+| Exception | Cause |
+|---|---|
+| `ValueError` | The queue is not running. The row stays in `dead_letters`. |
+| `LookupError` | The ID is not in `dead_letters`. It is wrong, or it was already replayed. |
+| `TimeoutError` | The queue stayed full for `admission_timeout_seconds`. The row stays in `dead_letters`. |
+| `RuntimeError` | A handler replayed on its own queue, or the consumer has stopped. |
+
+- **Replay is safe to repeat.** Replaying the same ID twice, or from two places at once, runs the job once. Every call after the first raises `LookupError`.
+- **Replay is crash-safe.** If the process dies after the move, the next `start()` recovers the job from `jobs`.
+- **`stop()` waits for replays** that have already started.
+- **A cancelled caller does not cancel the replay.** It finishes in the background.
 
 ## Repeating tasks
 

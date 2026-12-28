@@ -91,6 +91,30 @@ class JobLog:
                 await db.rollback()
                 raise
 
+    async def replay_deadletter(self, job_id: str) -> tuple[str, str, str] | None:
+        async with aiosqlite.connect(self._path, isolation_level=None) as db:
+            await db.execute("PRAGMA synchronous=FULL")
+            try:
+                await db.execute("BEGIN IMMEDIATE")
+                await db.execute("""
+                    INSERT INTO jobs (id, job_name, payload)
+                    SELECT id, job_name, payload FROM dead_letters
+                    WHERE id = ?
+                """, (job_id,))
+                result = await db.execute_fetchall("DELETE FROM dead_letters WHERE id = ? RETURNING id, job_name, payload", (job_id, ))
+                await db.commit()
+                if len(result) == 0:
+                    return None
+                job_id, job_name, payload = result[0]
+                return (
+                    job_id,
+                    job_name,
+                    payload
+                )
+            except BaseException:
+                await db.rollback()
+                raise
+
     async def update(self, job_id: str, attempts: int, last_error: str):
         async with self._db.execute(
             "UPDATE jobs SET attempts=?, error=? WHERE id=?",

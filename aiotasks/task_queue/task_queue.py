@@ -262,6 +262,42 @@ class TaskQueue[T]:
                 (job_id, job_name, payload)
             )
 
+    async def _replay_deadletter(
+        self,
+        job_id: str
+    ):
+
+        async with asyncio.timeout(
+            self._admission_timeout_seconds
+        ):
+            await self._queue_slots.acquire()
+        
+        enqueued = False
+
+        try:
+            if self._consumer_task is None or self._consumer_task.done():
+                raise RuntimeError("Task queue consumer is unavailable")
+
+            result = await self._job_log.replay_deadletter(job_id)
+
+            if result is None:
+                raise LookupError("Job not found")
+
+            job_id, job_name, payload = result
+
+            self._queue.put_nowait(
+                (job_id, job_name, payload)
+            )
+
+            enqueued = True
+
+            return job_id
+
+        finally:
+            if not enqueued:
+                self._queue_slots.release()
+
+
     async def _enqueue(self, job_name: str, payload: str) -> str:
         async with asyncio.timeout(
             self._admission_timeout_seconds
@@ -293,6 +329,44 @@ class TaskQueue[T]:
         finally:
             if not enqueued:
                 self._queue_slots.release()
+
+    async def replay_deadletter(self, job_id: str) -> str:
+
+        if not self.running:
+            raise ValueError(
+                "Can not replay deadletter jobs on a queue that is not running"
+            )
+
+        # Prevent handlers from waiting for capacity in their
+        # own queue while occupying its execution capacity.
+        if asyncio.current_task() in self._worker_tasks:
+            raise RuntimeError(
+                "Handlers can not replay dead letter jobs on their own task queue"
+            )
+
+
+        task = asyncio.create_task(
+            self._replay_deadletter(job_id)
+        )
+
+        self._enqueue_tasks.add(task)
+
+        def on_done(task: asyncio.Task):
+            self._enqueue_tasks.discard(task)
+
+            if not task.cancelled():
+                exc = task.exception()
+                if exc is not None:
+                    logger.error(
+                        "task_queue.replay_dead_letter_failed",
+                        e=str(exc)
+                    )
+
+        task.add_done_callback(on_done)
+
+        # Cancellation of the caller must not interrupt
+        # the persistence/enqueue sequence.
+        return await asyncio.shield(task)      
 
     async def enqueue(self, job_name: str, payload: dict) -> str:
         if not self.running:
@@ -508,3 +582,10 @@ def create_producer(queue: TaskQueue) -> Callable:
         return await queue.enqueue(job_name, payload)
 
     return producer
+
+def create_deadletter_replayer(queue: TaskQueue) -> Callable:
+
+    async def replayer(job_id: str) -> str:
+        return await queue.replay_deadletter(job_id)
+
+    return replayer
